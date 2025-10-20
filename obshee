@@ -1,0 +1,120 @@
+/**
+ * Считает статусы из "Ниши 2.0" (колонка G) и пишет в "Статусник":
+ * B5/C5  = 0. Текст пишется
+ * B6/C6  = 2. Размещай
+ * B7/C7  = 3. Размещаю
+ * B8/C8  = 4. Размещено, проверяй
+ * B9/C9  = не в индексе
+ * B13/C13= Партнерка есть
+ * B14/C14= На отслеживании
+ * B15/C15= Добавить партнеркуу
+ * B19/C19= Бан
+ * B20/C20= Бан (перечёркнутый)
+ * Версия: v2.0.2
+ */
+function snapshotStatuses() {
+  var SS   = SpreadsheetApp.getActiveSpreadsheet();
+  var TZ   = SS.getSpreadsheetTimeZone() || 'Europe/Warsaw';
+  var SRC  = SS.getSheetByName('Ниши 2.0');
+  var DEST = SS.getSheetByName('Статусник');
+  if (!SRC) throw new Error('Не найдена вкладка "Ниши 2.0".');
+  if (!DEST) throw new Error('Не найдена вкладка "Статусник".');
+
+  var TARGETS = [
+    { key: 'T0',      label: '0. Текст пишется',       row: 5 },
+    { key: 'T2',      label: '2. Размещай',            row: 6 },
+    { key: 'T3',      label: '3. Размещаю',            row: 7 },
+    { key: 'T4',      label: '4. Размещено, проверяй', row: 8 },
+    { key: 'NIDX',    label: 'не в индексе',           row: 9 },
+    { key: 'AFF',     label: 'Партнерка есть',         row: 13 },
+    { key: 'MON',     label: 'На отслеживании',        row: 14 },
+    { key: 'AFF_ADD', label: 'Добавить партнеркуу',    row: 15 },
+    { key: 'BAN',     label: 'Бан',                    row: 19 },
+    { key: 'BAN_S',   label: 'Бан (перечёркнутый)',    row: 20 }
+  ];
+
+  var statusCol = 7; // G
+  var lastRow   = SRC.getLastRow();
+  var now       = new Date();
+  var nowNote   = 'Обновлено: ' +
+                  Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm') +
+                  ' (' + TZ + ')';
+
+  // подписи слева (B)
+  for (var i = 0; i < TARGETS.length; i++) {
+    ensureLabel_(DEST, TARGETS[i].row, 'B', TARGETS[i].label);
+  }
+
+  if (lastRow < 2) {
+    for (var j = 0; j < TARGETS.length; j++) {
+      DEST.getRange(TARGETS[j].row, 3).setValue(0).setNote(nowNote);
+    }
+    return;
+  }
+
+  // значения и rich-текст для зачёркивания
+  var range  = SRC.getRange(2, statusCol, lastRow - 1, 1);
+  var values = range.getValues();
+  var rich   = range.getRichTextValues();
+
+  var counts = {};
+  for (i = 0; i < TARGETS.length; i++) counts[TARGETS[i].key] = 0;
+
+  var mapLabelToKey = {
+    '0. Текст пишется':       'T0',
+    '2. Размещай':            'T2',
+    '3. Размещаю':            'T3',
+    '4. Размещено, проверяй': 'T4',
+    'не в индексе':           'NIDX',
+    'Партнерка есть':         'AFF',
+    'На отслеживании':        'MON',
+    'Добавить партнеркуу':    'AFF_ADD'
+  };
+
+  for (i = 0; i < values.length; i++) {
+    var text = String(values[i][0]).trim();
+    if (text === 'Бан') {
+      var struck = isStruck_(rich[i][0]);
+      counts[struck ? 'BAN_S' : 'BAN']++;
+      continue;
+    }
+    var key = mapLabelToKey[text];
+    if (key) counts[key]++;
+  }
+
+  // запись итогов (C)
+  for (i = 0; i < TARGETS.length; i++) {
+    DEST.getRange(TARGETS[i].row, 3).setValue(counts[TARGETS[i].key]).setNote(nowNote);
+  }
+}
+
+function isStruck_(richTextValue) {
+  if (!richTextValue) return false;
+  if (typeof richTextValue.getRuns === 'function') {
+    var runs = richTextValue.getRuns();
+    if (runs && runs.length) {
+      for (var r = 0; r < runs.length; r++) {
+        var ts = runs[r].getTextStyle && runs[r].getTextStyle();
+        if (ts && ts.isStrikethrough && ts.isStrikethrough()) return true;
+      }
+      return false;
+    }
+  }
+  var ts = richTextValue.getTextStyle && richTextValue.getTextStyle();
+  return !!(ts && ts.isStrikethrough && ts.isStrikethrough());
+}
+
+function ensureLabel_(sheet, row, colLetter, text) {
+  var cell = sheet.getRange(colLetter + String(row));
+  if (!String(cell.getValue()).trim()) cell.setValue(text);
+}
+
+function createEvery4HoursTrigger() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'snapshotStatuses') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('snapshotStatuses').timeBased().everyHours(4).create();
+}
