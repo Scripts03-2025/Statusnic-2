@@ -1,0 +1,257 @@
+/**
+ * Statusnik counters with daily delta + rolling history
+ * Версия: v2.2.1  (Europe/Warsaw)
+ *
+ * === ЧТО Я ХОТЕЛ (зафиксировано в коде) ===
+ * - В колонке C показывать ТЕКУЩЕЕ количество по каждому статусу.
+ * - В колонке D показывать ПРИРОСТ ЗА СЕГОДНЯ = (текущее - baseline на начало дня).
+ * - В колонке E фиксировать ВЧЕРАШНИЙ ИТОГ ПРИРОСТА и дальше ИСТОРИЮ СДВИГАТЬ ВПРАВО (F, G, H...),
+ *   т.е. каждую ночь вставляется новый столбец сразу после D, и вчерашнее значение «падает» в E.
+ * - Начало дня фиксируется автотриггером ночью (00:05), baseline на сегодня = текущим значениям.
+ *
+ * === КОЛОНКИ ===
+ * B[row] — подпись статуса (текст).
+ * C[row] — текущее количество статуса (считаем каждые 4 часа).
+ * D[row] — прирост за сегодня (текущее - baseline).
+ * E[row] — итоговый прирост за вчера. История уходит вправо: F — позавчера, G — три дня назад и т.д.
+ * В ячейке E3 (и дальше по строке 3 вправо) пишется дата «YYYY-MM-DD» того дня, к которому относится столбец.
+ *
+ * === НОЧНОЙ РОЛЛОВЕР (00:05) ===
+ * 1) Считаем «текущее» — это фактически конец вчера/начало нового дня.
+ * 2) Находим baseline вчера и вычисляем вчерашний итог = end_of_day - baseline_вчера.
+ * 3) Вставляем НОВЫЙ СТОЛБЕЦ сразу после D — это новая E (подписываем в E3 вчерашнюю дату).
+ * 4) Пишем вчерашние итоги в новую E[row].
+ * 5) Ставим baseline на сегодня = текущим значениям.
+ * 6) Обнуляем D (новый день).
+ *
+ * === ТРИГГЕРЫ ===
+ * - snapshotStatuses(): каждые 4 часа.
+ * - rolloverDaily(): ежедневно 00:05.
+ *
+ * === TODO / ИДЕИ ДЛЯ ДОРАБОТОК ===
+ * - Ограничивать длину истории (например, хранить последние 30 дней — удалять самые старые колонки справа).
+ * - Форматировать заголовки дат в E3, F3... (например, "Вт 2025-10-21").
+ * - Кнопка «Сбросить baseline на текущие» (ручной старт дня в любое время).
+ * - Защита исторических столбцов от редактирования.
+ *
+ * === CHANGELOG ===
+ * v2.2.1 — добавлена подробная шапка-документация, без изменений логики.
+ * v2.2   — добавлена история вправо: ночной ролловер вставляет новый столбец E (вчера).
+ * v2.1   — добавлен baseline и колонка D (прирост за сегодня).
+ * v2.0.2 — стабильная версия счётчиков (без шаблонных строк).
+ */
+
+function snapshotStatuses() {
+  var SS   = SpreadsheetApp.getActiveSpreadsheet();
+  var TZ   = SS.getSpreadsheetTimeZone() || 'Europe/Warsaw';
+  var SRC  = SS.getSheetByName('Ниши 2.0');
+  var DEST = SS.getSheetByName('Статусник');
+  if (!SRC) throw new Error('Не найдена вкладка "Ниши 2.0".');
+  if (!DEST) throw new Error('Не найдена вкладка "Статусник".');
+
+  // ---- настройки колонок ----
+  var COL_LABEL = 2; // B
+  var COL_CURR  = 3; // C
+  var COL_TODAY = 4; // D
+  var COL_E0    = 5; // E — сюда упадёт вчера при первом ролловере
+
+  // ---- статусы и строки ----
+  var TARGETS = [
+    { key: 'T0',      label: '0. Текст пишется',       row: 5  },
+    { key: 'T2',      label: '2. Размещай',            row: 6  },
+    { key: 'T3',      label: '3. Размещаю',            row: 7  },
+    { key: 'T4',      label: '4. Размещено, проверяй', row: 8  },
+    { key: 'NIDX',    label: 'не в индексе',           row: 9  },
+    { key: 'AFF',     label: 'Партнерка есть',         row: 13 },
+    { key: 'MON',     label: 'На отслеживании',        row: 14 },
+    { key: 'AFF_ADD', label: 'Добавить партнеркуу',    row: 15 },
+    { key: 'BAN',     label: 'Бан',                    row: 19 },
+    { key: 'BAN_S',   label: 'Бан (перечёркнутый)',    row: 20 }
+  ];
+
+  var statusCol = 7; // G в "Ниши 2.0"
+  var now       = new Date();
+  var nowNote   = 'Обновлено: ' + Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm') + ' (' + TZ + ')';
+
+  // подписи слева (B)
+  for (var i = 0; i < TARGETS.length; i++) {
+    ensureLabel_(DEST, TARGETS[i].row, 'B', TARGETS[i].label);
+  }
+
+  // считаем текущее
+  var counts = countStatuses_(SRC, statusCol, TARGETS);
+
+  // baseline на сегодня (если нет — принимаем равным текущим)
+  var todayStr = Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
+  var baselineObj = getBaselineForDate_(todayStr);
+  if (!baselineObj) {
+    baselineObj = {};
+    for (i = 0; i < TARGETS.length; i++) baselineObj[TARGETS[i].key] = counts[TARGETS[i].key] || 0;
+  }
+
+  // запись: C = текущее, D = delta сегодня
+  for (i = 0; i < TARGETS.length; i++) {
+    var key   = TARGETS[i].key;
+    var row   = TARGETS[i].row;
+    var curr  = counts[key] || 0;
+    var base  = (baselineObj[key] != null) ? baselineObj[key] : curr;
+    var delta = curr - base;
+    if (delta < 0) delta = 0;
+
+    DEST.getRange(row, COL_CURR).setValue(curr).setNote(nowNote);
+    DEST.getRange(row, COL_TODAY).setValue(delta).setNote(nowNote);
+  }
+}
+
+/**
+ * Ночной ролловер (00:05):
+ * - рассчитывает вчерашний итог прироста;
+ * - вставляет новый столбец сразу ПОСЛЕ D (новая E) и подписывает дату в E3;
+ * - записывает вчерашние итоги в E[row];
+ * - baseline на сегодня = текущим значениям;
+ * - очищает D[row] (новый день начинается с 0).
+ */
+function rolloverDaily() {
+  var SS   = SpreadsheetApp.getActiveSpreadsheet();
+  var TZ   = SS.getSpreadsheetTimeZone() || 'Europe/Warsaw';
+  var SRC  = SS.getSheetByName('Ниши 2.0');
+  var DEST = SS.getSheetByName('Статусник');
+  if (!SRC) throw new Error('Не найдена вкладка "Ниши 2.0".');
+  if (!DEST) throw new Error('Не найдена вкладка "Статусник".');
+
+  var COL_TODAY = 4; // D
+  var COL_EHEAD = 3; // строка заголовков дат (мы пишем дату в row=3)
+
+  var TARGETS = [
+    { key: 'T0',      label: '0. Текст пишется',       row: 5  },
+    { key: 'T2',      label: '2. Размещай',            row: 6  },
+    { key: 'T3',      label: '3. Размещаю',            row: 7  },
+    { key: 'T4',      label: '4. Размещено, проверяй', row: 8  },
+    { key: 'NIDX',    label: 'не в индексе',           row: 9  },
+    { key: 'AFF',     label: 'Партнерка есть',         row: 13 },
+    { key: 'MON',     label: 'На отслеживании',        row: 14 },
+    { key: 'AFF_ADD', label: 'Добавить партнеркуу',    row: 15 },
+    { key: 'BAN',     label: 'Бан',                    row: 19 },
+    { key: 'BAN_S',   label: 'Бан (перечёркнутый)',    row: 20 }
+  ];
+
+  var statusCol = 7; // G
+  var now       = new Date();
+
+  // считаем текущее (это значение на момент смены дня)
+  var countsNow = countStatuses_(SRC, statusCol, TARGETS);
+
+  // baseline вчера
+  var yDateStr  = Utilities.formatDate(new Date(now.getTime() - 24*60*60*1000), TZ, 'yyyy-MM-dd');
+  var baselineY = getBaselineForDate_(yDateStr) || {};
+
+  // вчерашние итоги = end_of_day - baseline_вчера
+  var deltasY = {};
+  for (var i = 0; i < TARGETS.length; i++) {
+    var key = TARGETS[i].key;
+    var end = countsNow[key] || 0;
+    var base = baselineY[key] || 0;
+    var d = end - base;
+    if (d < 0) d = 0;
+    deltasY[key] = d;
+  }
+
+  // вставляем новую E (сразу после D)
+  DEST.insertColumnAfter(COL_TODAY);
+  // подпись даты в E3
+  DEST.getRange(COL_EHEAD, COL_TODAY + 1).setValue(yDateStr).setHorizontalAlignment('center').setFontWeight('bold');
+
+  // записываем вчерашние итоги в новую E[row]
+  for (i = 0; i < TARGETS.length; i++) {
+    DEST.getRange(TARGETS[i].row, COL_TODAY + 1).setValue(deltasY[TARGETS[i].key]);
+  }
+
+  // baseline на сегодня = текущим значениям
+  var tDateStr = Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
+  setBaselineForDate_(tDateStr, countsNow);
+
+  // обнуляем D (старт нового дня)
+  for (i = 0; i < TARGETS.length; i++) {
+    DEST.getRange(TARGETS[i].row, COL_TODAY).setValue(0);
+  }
+}
+
+/** Создаёт триггеры: каждые 4 часа (snapshot) и ночной ролловер в 00:05 ежедневно */
+function createAllTriggers() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    var fn = triggers[i].getHandlerFunction();
+    if (fn === 'snapshotStatuses' || fn === 'rolloverDaily') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('snapshotStatuses').timeBased().everyHours(4).create();
+  ScriptApp.newTrigger('rolloverDaily').timeBased().atHour(0).nearMinute(5).everyDays(1).create();
+}
+
+/* ===================== helpers ===================== */
+
+function countStatuses_(SRC, statusCol, TARGETS) {
+  var lastRow = SRC.getLastRow();
+  var counts = {};
+  for (var i = 0; i < TARGETS.length; i++) counts[TARGETS[i].key] = 0;
+
+  if (lastRow >= 2) {
+    var range  = SRC.getRange(2, statusCol, lastRow - 1, 1);
+    var values = range.getValues();
+    var rich   = range.getRichTextValues();
+
+    var mapLabelToKey = {
+      '0. Текст пишется':       'T0',
+      '2. Размещай':            'T2',
+      '3. Размещаю':            'T3',
+      '4. Размещено, проверяй': 'T4',
+      'не в индексе':           'NIDX',
+      'Партнерка есть':         'AFF',
+      'На отслеживании':        'MON',
+      'Добавить партнеркуу':    'AFF_ADD'
+    };
+
+    for (var r = 0; r < values.length; r++) {
+      var text = String(values[r][0]).trim();
+      if (text === 'Бан') {
+        var struck = isStruck_(rich[r][0]);
+        counts[struck ? 'BAN_S' : 'BAN']++;
+        continue;
+      }
+      var key = mapLabelToKey[text];
+      if (key) counts[key]++;
+    }
+  }
+  return counts;
+}
+
+function isStruck_(richTextValue) {
+  if (!richTextValue) return false;
+  if (typeof richTextValue.getRuns === 'function') {
+    var runs = richTextValue.getRuns();
+    if (runs && runs.length) {
+      for (var i = 0; i < runs.length; i++) {
+        var ts = runs[i].getTextStyle && runs[i].getTextStyle();
+        if (ts && ts.isStrikethrough && ts.isStrikethrough()) return true;
+      }
+      return false;
+    }
+  }
+  var ts = richTextValue.getTextStyle && richTextValue.getTextStyle();
+  return !!(ts && ts.isStrikethrough && ts.isStrikethrough());
+}
+
+function ensureLabel_(sheet, row, colLetter, text) {
+  var cell = sheet.getRange(colLetter + String(row));
+  if (!String(cell.getValue()).trim()) cell.setValue(text);
+}
+
+/** ScriptProperties: baseline:YYYY-MM-DD → JSON с ключами статусов */
+function getBaselineForDate_(ymd) {
+  var raw = PropertiesService.getScriptProperties().getProperty('baseline:' + ymd);
+  return raw ? JSON.parse(raw) : null;
+}
+function setBaselineForDate_(ymd, obj) {
+  PropertiesService.getScriptProperties().setProperty('baseline:' + ymd, JSON.stringify(obj || {}));
+}
